@@ -26,6 +26,15 @@ async function getBannerBuffer(url) {
   return bannerCache
 }
 
+// Días que faltan para Navidad (0 = hoy es Navidad)
+function diasParaNavidad() {
+  const hoy = new Date()
+  let navidad = new Date(hoy.getFullYear(), 11, 25)
+  const hoySinHora = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate())
+  if (hoySinHora > navidad) navidad = new Date(hoy.getFullYear() + 1, 11, 25)
+  return Math.round((navidad - hoySinHora) / 86400000)
+}
+
 const catNombres = {
   "info":     "𝙸𝙽𝙵𝙾",
   "misc":     "𝙼𝙸𝚂𝙲",
@@ -42,20 +51,37 @@ const catNombres = {
   "fun":      "𝙵𝚄𝙽",
 }
 
+// Emoji navideño por categoría
+const catEmojis = {
+  "info":     "🎄",
+  "misc":     "🧦",
+  "dl":       "🎁",
+  "grupos":   "⛄",
+  "owner":    "👑",
+  "utils":    "🔔",
+  "stickers": "⭐",
+  "sockets":  "🦌",
+  "ia":       "❄️",
+  "economy":  "🍪",
+  "anime":    "🎅",
+  "gacha":    "🎀",
+  "fun":      "🎉",
+}
+
 const catDescripciones = {
-  "info":     "🌸 Comandos de información.",
-  "misc":     "🌸 Comandos misc.",
-  "dl":       "🌸 Comandos de descargas.",
-  "grupos":   "🌸 Comandos para gestionar grupos.",
-  "owner":    "🌸 Comandos de owner.",
-  "utils":    "🌸 Comandos útiles.",
-  "stickers": "🌸 Comandos para gestionar stickers.",
-  "sockets":  "🌸 Comandos para subbots.",
-  "ia":       "🌸 Comandos para inteligencia artificial.",
-  "economy":  "🌸 Comandos de economía.",
-  "anime":    "🌸 Comandos de reacciones anime.",
-  "gacha":    "🌸 Comandos de gacha y waifus.",
-  "fun":      "🌸 Comandos de entretenimiento y diversión.",
+  "info":     "🎄 Comandos de información.",
+  "misc":     "🎄 Comandos misc.",
+  "dl":       "🎄 Comandos de descargas.",
+  "grupos":   "🎄 Comandos para gestionar grupos.",
+  "owner":    "🎄 Comandos de owner.",
+  "utils":    "🎄 Comandos útiles.",
+  "stickers": "🎄 Comandos para gestionar stickers.",
+  "sockets":  "🎄 Comandos para subbots.",
+  "ia":       "🎄 Comandos para inteligencia artificial.",
+  "economy":  "🎄 Comandos de economía.",
+  "anime":    "🎄 Comandos de reacciones anime.",
+  "gacha":    "🎄 Comandos de gacha y waifus.",
+  "fun":      "🎄 Comandos de entretenimiento y diversión.",
 }
 
 export default {
@@ -99,35 +125,49 @@ export default {
         categories[cat].add(names[0])
       }
 
-      let textoMenu = `╭─❍ 𝐇𝐨𝐥𝐚 *@${senderNum}* ❍─╮\n`;
-      textoMenu += `┃ 彡 Soy "${nombreBot}"\n`;
+      // Cuenta regresiva navideña
+      const dias = diasParaNavidad()
+      const cuentaNavidad = dias === 0
+        ? "🎅 ¡Feliz Navidad! 🎁"
+        : dias === 1
+          ? "🎅 ¡Mañana es Navidad!"
+          : `🎅 Faltan ${dias} días para Navidad`
+
+      let textoMenu = `❄️ ⛄ ❄️ 🎄 ❄️ ⛄ ❄️ 🎄 ❄️\n`;
+      textoMenu += `╭─🎄 𝐇𝐨𝐥𝐚 *@${senderNum}* 🎄─╮\n`;
+      textoMenu += `┃ 🎅 Soy "${nombreBot}"\n`;
+      textoMenu += `┃ ✨ ¡Felices fiestas!\n`;
       textoMenu += `╰────────────╯\n`;
       textoMenu += `╭━━━━━━━━━━━━━━━━━━\n`;
-      textoMenu += `│ 🌀 𝚃𝙸𝙿𝙾 : ${tipoBot}\n`;
+      textoMenu += `│ 🎁 𝚃𝙸𝙿𝙾 : ${tipoBot}\n`;
       textoMenu += `│ 🖥️ 𝚂𝙸𝚂𝚃𝙴𝙼𝙰 : Android\n`;
       textoMenu += `│ 👤 𝚄𝚂𝙴𝚁 : @${senderNum}\n`;
       textoMenu += `│ 🔗 𝚄𝚁𝙻 : ${linkMatch}\n`;
+      textoMenu += `│ ${cuentaNavidad}\n`;
       textoMenu += `╰━━━━━━━━━━━━━━━━━━\n\n`;
 
       for (const [cat, cmds] of Object.entries(categories)) {
         const categoriaLimped = cat.toLowerCase().trim();
         const nombreFormateado = catNombres[categoriaLimped] || categoriaLimped.toUpperCase();
-        const descripcion = catDescripciones[categoriaLimped] || "彡 Comandos.";
+        const descripcion = catDescripciones[categoriaLimped] || "🎄 Comandos.";
+        const emojiCat = catEmojis[categoriaLimped] || "🎁";
 
-        textoMenu += `⌈ 𝙎𝙀𝘾𝙏𝙊𝙍 ⌋ *${nombreFormateado}*\n`;
+        textoMenu += `${emojiCat} ⌈ 𝙎𝙀𝘾𝙏𝙊𝙍 ⌋ *${nombreFormateado}* ${emojiCat}\n`;
         textoMenu += `${descripcion}\n`;
 
         for (const cmd of cmds) {
-          textoMenu += `  🌈 *${usedPrefix}${cmd}*\n`;
+          textoMenu += `  🎁 *${usedPrefix}${cmd}*\n`;
         }
 
         textoMenu += `\n`;
       }
 
       textoMenu += `╭━─━─━─━─━─━─━─━╮\n`;
-      textoMenu += `  ᴘᴏᴡᴇʀᴇᴅ ʙʏ 𝓡𝓮𝔂 𝓡𝓾𝚏𝚒𝓷𝓸 👑\n`;
+      textoMenu += `  🎄 ᴘᴏᴡᴇʀᴇᴅ ʙʏ 𝓡𝓮𝔂 𝓡𝓾𝚏𝚒𝓷𝓸 🎅\n`;
+      textoMenu += `  ⛄ ¡Feliz Navidad y próspero Año Nuevo! 🎆\n`;
       textoMenu += `🔗 ${linkMatch}\n`;
-      textoMenu += `╰━─━─━─━─━─━─━─━╯`;
+      textoMenu += `╰━─━─━─━─━─━─━─━╯\n`;
+      textoMenu += `❄️ ⛄ ❄️ 🎄 ❄️ ⛄ ❄️ 🎄 ❄️`;
 
       let imgBanner
       if (mediaCache && lastUsedUrl === urlFoto && Date.now() - mediaCacheTime < 3600000) {
@@ -151,8 +191,8 @@ export default {
           text: textoMenu,
           matchedText: linkMatch,
           canonicalUrl: linkMatch,
-          description: `Powered by 𝓡𝓮𝔂 𝓡𝓾𝚏𝚒𝓷𝓸 👑 | ${nombreBot}`,
-          title: nombreBot.toUpperCase(),
+          description: `🎄 Powered by 𝓡𝓮𝔂 𝓡𝓾𝚏𝚒𝓷𝓸 🎅 | ${nombreBot}`,
+          title: `🎄 ${nombreBot.toUpperCase()} 🎄`,
           previewType: 0,
           jpegThumbnail: imgBanner.jpegThumbnail,
           thumbnailDirectPath: imgBanner.directPath,
