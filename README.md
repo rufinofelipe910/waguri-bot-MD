@@ -59,12 +59,12 @@
 
 ### `🍋‍🟩 DESARROLLADOR PRINCIPAL`
 <a href="https://github.com/rufinofelipe910/Waguri-web/graphs/contributors">
-<img src="https://contrib.rocks/image?repo=rufinofelipe910/Waguri-web" />
+<img src="https://files.evogb.win/4sgl30.jpg" />
 </a>
 
 ### `🪷 COLABORADORES Y DESARROLLADORRES`
 <p align="center">
-  <a href="https://github.com/rufinofelipe910"><img src="https://github.com/rufinofelipe910.png" width="130" height="130" alt="Rufino"/></a>
+  <a href="https://github.com/rufinofelipe910"><img src="https://files.evogb.win/4sgl30.jpg" width="130" height="130" alt="Rufino"/></a>
   <a href="https://github.com/ANDERSONTELLO"><img src="https://github.com/ANDERSONTELLO.png" width="130" height="130" alt="Ander"/></a>
   <a href="https://github.com/DuarteXV"><img src="https://github.com/DuarteXV.png" width="130" height="130" alt="Duarte"/></a>
 </p>
