@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://nube.stellarwa.xyz/rf/oWrO6YUdNDL3.jpg" alt="Banner Waguri Bot" width="100%">
+  <img src="https://files.evogb.win/p4LmBS.jpg" alt="Banner Waguri Bot" width="100%">
 </div>
 
 <div align="center">
