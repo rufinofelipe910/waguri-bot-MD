@@ -1,255 +1,399 @@
-import { db } from './db.js'
+import Database from "better-sqlite3";
+import { mkdirSync } from "fs";
 
-/* =====================================
+/* ==========================================
    WAGURI COMPANY PAYROLL 👑
    Sistema de nóminas empresariales
-   ===================================== */
+   ========================================== */
 
-const HOUR = 60 * 60 * 1000
+mkdirSync("./database", { recursive: true });
 
-const PAYROLL_INTERVAL = HOUR
+const database = new Database("./database/yuta.sqlite");
 
-const payrollDB = db.instance
+database.pragma("journal_mode = WAL");
+database.pragma("synchronous = FULL");
+database.pragma("busy_timeout = 10000");
+database.pragma("foreign_keys = ON");
 
-payrollDB.exec(`
-  CREATE TABLE IF NOT EXISTS company_payroll (
+const HOUR = 60 * 60 * 1000;
+
+function normalizeJid(jid = "") {
+  return String(jid).split("@")[0].split(":")[0];
+}
+
+// ==========================================
+// TABLA DE HISTORIAL
+// ==========================================
+
+database.exec(`
+  CREATE TABLE IF NOT EXISTS company_payroll_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    company_owner TEXT NOT NULL,
+    company_id INTEGER NOT NULL,
     employee_jid TEXT NOT NULL,
     amount INTEGER NOT NULL,
     paid_at INTEGER NOT NULL,
-    period INTEGER NOT NULL
+    period INTEGER NOT NULL,
+    FOREIGN KEY(company_id)
+      REFERENCES companies(id)
+      ON DELETE CASCADE
   );
 
-  CREATE INDEX IF NOT EXISTS idx_payroll_employee
-  ON company_payroll(employee_jid);
+  CREATE INDEX IF NOT EXISTS idx_payroll_history_company
+  ON company_payroll_history(company_id);
 
-  CREATE INDEX IF NOT EXISTS idx_payroll_owner
-  ON company_payroll(company_owner);
+  CREATE INDEX IF NOT EXISTS idx_payroll_history_employee
+  ON company_payroll_history(employee_jid);
 
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_payroll_unique
-  ON company_payroll(company_owner, employee_jid, period);
-`)
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_payroll_history_period
+  ON company_payroll_history(company_id, employee_jid, period);
+`);
 
-const insertPayroll = payrollDB.prepare(`
-  INSERT INTO company_payroll (
-    company_owner,
-    employee_jid,
-    amount,
-    paid_at,
-    period
-  )
-  VALUES (?, ?, ?, ?, ?)
-`)
+// ==========================================
+// CONSULTAS
+// ==========================================
 
-const getLastPayment = payrollDB.prepare(`
+const getCompany = database.prepare(`
+  SELECT *
+  FROM companies
+  WHERE owner = ?
+`);
+
+const getEmployees = database.prepare(`
+  SELECT *
+  FROM company_employees
+  WHERE company_id = ?
+  ORDER BY id ASC
+`);
+
+const getPending = database.prepare(`
   SELECT *
   FROM company_payroll
-  WHERE company_owner = ?
-  AND employee_jid = ?
-  ORDER BY paid_at DESC
-  LIMIT 1
-`)
+  WHERE company_id = ?
+  AND amount > 0
+  ORDER BY id ASC
+`);
 
-const getHistory = payrollDB.prepare(`
+const getHistory = database.prepare(`
   SELECT *
-  FROM company_payroll
-  WHERE company_owner = ?
+  FROM company_payroll_history
+  WHERE company_id = ?
   ORDER BY paid_at DESC
   LIMIT ?
-`)
+`);
 
-const getEmployeeHistory = payrollDB.prepare(`
+const getEmployeeHistory = database.prepare(`
   SELECT *
-  FROM company_payroll
+  FROM company_payroll_history
   WHERE employee_jid = ?
   ORDER BY paid_at DESC
   LIMIT ?
-`)
+`);
 
-const getTotalPaid = payrollDB.prepare(`
+const getTotalPaid = database.prepare(`
   SELECT COALESCE(SUM(amount), 0) AS total
-  FROM company_payroll
-  WHERE company_owner = ?
-`)
+  FROM company_payroll_history
+  WHERE company_id = ?
+`);
 
-const getPeriodPayments = payrollDB.prepare(`
-  SELECT *
-  FROM company_payroll
-  WHERE company_owner = ?
+const getPaidPeriod = database.prepare(`
+  SELECT COALESCE(SUM(amount), 0) AS total
+  FROM company_payroll_history
+  WHERE company_id = ?
   AND period = ?
-`)
+`);
 
-function getPeriod(timestamp = Date.now()) {
-  return Math.floor(timestamp / PAYROLL_INTERVAL)
-}
+// ==========================================
+// PROCESAR NÓMINA
+// ==========================================
 
-function validateSalary(salary) {
-  return Number.isSafeInteger(salary) && salary > 0
-}
+const processPayrollTransaction = database.transaction((companyId, now) => {
+  const company = database.prepare(`
+    SELECT *
+    FROM companies
+    WHERE id = ?
+  `).get(companyId);
+
+  if (!company) {
+    throw new Error("La empresa no existe.");
+  }
+
+  const employees = getEmployees.all(companyId);
+
+  const period = Math.floor(now / HOUR);
+
+  const paid = [];
+  const skipped = [];
+
+  let totalPaid = 0;
+
+  const pendingPayments = getPending.all(companyId);
+
+  for (const employee of employees) {
+    const jid = normalizeJid(employee.jid);
+
+    const salary = Math.floor(Number(employee.salary) || 0);
+
+    if (!jid || salary <= 0) {
+      skipped.push({
+        employee: jid,
+        reason: "invalid_salary"
+      });
+
+      continue;
+    }
+
+    const alreadyPaid = database.prepare(`
+      SELECT id
+      FROM company_payroll_history
+      WHERE company_id = ?
+      AND employee_jid = ?
+      AND period = ?
+    `).get(companyId, jid, period);
+
+    if (alreadyPaid) {
+      skipped.push({
+        employee: jid,
+        reason: "already_paid"
+      });
+
+      continue;
+    }
+
+    const pending = pendingPayments.find(
+      item => normalizeJid(item.employee_jid) === jid
+    );
+
+    if (!pending || Number(pending.amount) <= 0) {
+      skipped.push({
+        employee: jid,
+        reason: "no_pending_salary"
+      });
+
+      continue;
+    }
+
+    const amount = Math.min(
+      salary,
+      Math.floor(Number(pending.amount))
+    );
+
+    if (amount <= 0) continue;
+
+    const userRow = database.prepare(`
+      SELECT data
+      FROM users
+      WHERE jid = ?
+    `).get(jid);
+
+    if (!userRow) {
+      skipped.push({
+        employee: jid,
+        reason: "user_not_found"
+      });
+
+      continue;
+    }
+
+    let user;
+
+    try {
+      user = JSON.parse(userRow.data || "{}");
+    } catch {
+      skipped.push({
+        employee: jid,
+        reason: "invalid_user_data"
+      });
+
+      continue;
+    }
+
+    user.bolsillo = Math.max(
+      0,
+      Number(user.bolsillo) || 0
+    ) + amount;
+
+    database.prepare(`
+      UPDATE users
+      SET data = ?
+      WHERE jid = ?
+    `).run(JSON.stringify(user), jid);
+
+    database.prepare(`
+      UPDATE company_payroll
+      SET amount = amount - ?
+      WHERE id = ?
+    `).run(amount, pending.id);
+
+    database.prepare(`
+      DELETE FROM company_payroll
+      WHERE id = ?
+      AND amount <= 0
+    `).run(pending.id);
+
+    database.prepare(`
+      INSERT INTO company_payroll_history (
+        company_id,
+        employee_jid,
+        amount,
+        paid_at,
+        period
+      )
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      companyId,
+      jid,
+      amount,
+      now,
+      period
+    );
+
+    paid.push({
+      employee: jid,
+      amount
+    });
+
+    totalPaid += amount;
+  }
+
+  return {
+    success: true,
+    company: company.name,
+    paid,
+    skipped,
+    totalPaid,
+    employeesPaid: paid.length,
+    period
+  };
+});
+
+// ==========================================
+// API PÚBLICA
+// ==========================================
 
 export const companyPayroll = {
 
-  // =====================================
-  // CALCULAR PRÓXIMA NÓMINA
-  // =====================================
+  // Consultar nóminas pendientes.
+  getPending(owner) {
+    const company = getCompany.get(normalizeJid(owner));
 
-  getNextPayment(owner, employee) {
-    const last = getLastPayment.get(owner, employee)
+    if (!company) return [];
 
-    if (!last) return Date.now()
-
-    return (last.period + 1) * PAYROLL_INTERVAL
+    return getPending.all(company.id);
   },
 
-  // =====================================
-  // CONSULTAR ÚLTIMO PAGO
-  // =====================================
+  // Consultar empleados.
+  getEmployees(owner) {
+    const company = getCompany.get(normalizeJid(owner));
 
-  getLastPayment(owner, employee) {
-    return getLastPayment.get(owner, employee) || null
+    if (!company) return [];
+
+    return getEmployees.all(company.id);
   },
 
-  // =====================================
-  // CONSULTAR HISTORIAL
-  // =====================================
+  // Procesar nóminas de una empresa.
+  process(owner) {
+    const company = getCompany.get(normalizeJid(owner));
 
-  getHistory(owner, limit = 20) {
-    return getHistory.all(owner, limit)
-  },
-
-  getEmployeeHistory(employee, limit = 20) {
-    return getEmployeeHistory.all(employee, limit)
-  },
-
-  // =====================================
-  // TOTAL DE SALARIOS PAGADOS
-  // =====================================
-
-  getTotalPaid(owner) {
-    return getTotalPaid.get(owner).total
-  },
-
-  // =====================================
-  // PAGAR NÓMINA DE UN EMPLEADO
-  // =====================================
-
-  payEmployee(owner, employee, salary) {
-    if (!validateSalary(salary)) {
-      throw new Error('El salario debe ser un entero positivo.')
+    if (!company) {
+      throw new Error("No tienes ninguna empresa.");
     }
 
-    const now = Date.now()
-    const period = getPeriod(now)
+    return processPayrollTransaction(
+      company.id,
+      Date.now()
+    );
+  },
 
-    const transaction = payrollDB.transaction(() => {
-      const alreadyPaid = getPeriodPayments.all(owner, period)
-        .some(payment => payment.employee_jid === employee)
+  // Procesar todas las empresas.
+  processAll() {
+    const companies = database.prepare(`
+      SELECT id, owner, name
+      FROM companies
+      ORDER BY id ASC
+    `).all();
 
-      if (alreadyPaid) {
-        return {
+    const results = [];
+
+    for (const company of companies) {
+      try {
+        results.push({
+          owner: company.owner,
+          ...processPayrollTransaction(
+            company.id,
+            Date.now()
+          )
+        });
+      } catch (error) {
+        results.push({
+          owner: company.owner,
           success: false,
-          reason: 'already_paid'
-        }
+          error: error.message
+        });
       }
-
-      insertPayroll.run(
-        owner,
-        employee,
-        salary,
-        now,
-        period
-      )
-
-      return {
-        success: true,
-        amount: salary,
-        employee,
-        paidAt: now
-      }
-    })
-
-    return transaction()
-  },
-
-  // =====================================
-  // PROCESAR NÓMINA COMPLETA
-  // =====================================
-
-  processPayroll(owner, employees) {
-    if (!Array.isArray(employees)) {
-      throw new Error('La lista de empleados no es válida.')
     }
 
-    const now = Date.now()
-    const period = getPeriod(now)
-
-    const transaction = payrollDB.transaction(() => {
-      const paid = []
-      const skipped = []
-
-      for (const employee of employees) {
-        if (!employee?.jid || !validateSalary(employee.salary)) {
-          skipped.push({
-            employee: employee?.jid || null,
-            reason: 'invalid_data'
-          })
-
-          continue
-        }
-
-        const exists = getPeriodPayments.all(owner, period)
-          .some(payment => payment.employee_jid === employee.jid)
-
-        if (exists) {
-          skipped.push({
-            employee: employee.jid,
-            reason: 'already_paid'
-          })
-
-          continue
-        }
-
-        insertPayroll.run(
-          owner,
-          employee.jid,
-          employee.salary,
-          now,
-          period
-        )
-
-        paid.push({
-          employee: employee.jid,
-          amount: employee.salary
-        })
-      }
-
-      return {
-        success: true,
-        paid,
-        skipped,
-        total: paid.reduce((sum, item) => sum + item.amount, 0)
-      }
-    })
-
-    return transaction()
+    return results;
   },
 
-  // =====================================
-  // ESTADÍSTICAS
-  // =====================================
+  // Historial empresarial.
+  getHistory(owner, limit = 20) {
+    const company = getCompany.get(normalizeJid(owner));
 
+    if (!company) return [];
+
+    return getHistory.all(
+      company.id,
+      Math.max(1, Math.min(100, Number(limit) || 20))
+    );
+  },
+
+  // Historial individual.
+  getEmployeeHistory(employee, limit = 20) {
+    return getEmployeeHistory.all(
+      normalizeJid(employee),
+      Math.max(1, Math.min(100, Number(limit) || 20))
+    );
+  },
+
+  // Total pagado.
+  getTotalPaid(owner) {
+    const company = getCompany.get(normalizeJid(owner));
+
+    if (!company) return 0;
+
+    return getTotalPaid.get(company.id).total;
+  },
+
+  // Estadísticas.
   getStats(owner) {
-    const total = getTotalPaid.get(owner).total
-    const history = getHistory.all(owner, 100)
+    const company = getCompany.get(normalizeJid(owner));
+
+    if (!company) {
+      throw new Error("No tienes ninguna empresa.");
+    }
+
+    const pending = getPending.all(company.id);
+
+    const history = getHistory.all(company.id, 100);
 
     return {
-      totalPaid: total,
-      payments: history.length,
-      lastPayment: history[0] || null
-    }
+      company: company.name,
+      employees: getEmployees.all(company.id).length,
+      pendingPayments: pending.length,
+      pendingAmount: pending.reduce(
+        (sum, item) => sum + Number(item.amount || 0),
+        0
+      ),
+      totalPaid: getTotalPaid.get(company.id).total,
+      recentPayments: history
+    };
+  },
+
+  // Consultar intervalo de nómina.
+  getInterval() {
+    return HOUR;
   }
 
-}
+};
 
-export default companyPayroll
+export default companyPayroll;
