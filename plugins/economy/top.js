@@ -6,21 +6,19 @@ function normalizeJid(jid = '') {
     .split('@')[0]
 }
 
-function cleanName(name) {
-  if (!name || typeof name !== 'string') return ''
-
-  name = name.trim()
-
-  // Evitar mostrar números como nombres
-  if (/^\+?\d+$/.test(name)) return ''
-
-  return name
+function getBalance(value) {
+  const balance = Number(value ?? 0)
+  return Number.isFinite(balance) ? balance : 0
 }
 
-function getBalance(value) {
-  const number = Number(value ?? 0)
+function cleanName(name) {
+  if (typeof name !== 'string') return ''
 
-  return Number.isFinite(number) ? number : 0
+  const result = name.trim()
+
+  if (!result || /^\+?\d+$/.test(result)) return ''
+
+  return result
 }
 
 export default {
@@ -32,20 +30,13 @@ export default {
 
   ownerOnly: false,
 
-  async run({ sock, from, reply, react, pushName, sender }) {
+  async run({ sock, from, reply, react, sender, pushName }) {
     try {
-      // Obtener información del grupo
       const metadata = await sock.groupMetadata(from)
 
       const participants = metadata.participants || []
 
-      if (!participants.length) {
-        return await reply({
-          text: '❌ No se pudieron obtener los participantes del grupo.'
-        })
-      }
-
-      // Mapa de participantes
+      // Crear índice de participantes
       const participantMap = new Map()
 
       for (const participant of participants) {
@@ -56,10 +47,7 @@ export default {
         ].filter(Boolean)
 
         for (const jid of identifiers) {
-          participantMap.set(normalizeJid(jid), {
-            ...participant,
-            originalJid: participant.id
-          })
+          participantMap.set(normalizeJid(jid), participant)
         }
       }
 
@@ -67,12 +55,12 @@ export default {
       const allUsers = db.getAllUsers()
 
       if (!allUsers.length) {
-        return await reply({
-          text: '📊 *Ranking de WaguriCoins*\n\nTodavía no hay usuarios registrados.'
+        return reply({
+          text: '📊 *Ranking de WaguriCoins*\n\nNo hay usuarios registrados.'
         })
       }
 
-      // Construir ranking
+      // Preparar ranking
       const ranking = allUsers
         .map(user => {
           const bolsillo = getBalance(user.bolsillo)
@@ -81,26 +69,27 @@ export default {
           return {
             jid: user.jid,
             id: normalizeJid(user.jid),
+            nombreGuardado: cleanName(user.pushName),
             bolsillo,
             banco,
             total: bolsillo + banco
           }
         })
 
-        // Relacionar usuarios de SQLite con participantes
         .map(user => {
           const participant = participantMap.get(user.id)
 
           if (!participant) return null
 
           let nombre =
+            user.nombreGuardado ||
             cleanName(participant.name) ||
             cleanName(participant.notify) ||
             cleanName(participant.verifiedName)
 
-          // Aprovechar el nombre del mensaje que ejecuta el comando
+          // Nombre del usuario que ejecuta el comando
           if (
-            user.id === normalizeJid(sender) &&
+            normalizeJid(sender) === user.id &&
             cleanName(pushName)
           ) {
             nombre = cleanName(pushName)
@@ -108,8 +97,8 @@ export default {
 
           return {
             ...user,
-            nombre: nombre || 'Usuario de WhatsApp',
-            mention: participant.originalJid
+            nombre: nombre || 'Nombre no disponible',
+            mention: participant.id
           }
         })
 
@@ -120,25 +109,16 @@ export default {
         .slice(0, 10)
 
       if (!ranking.length) {
-        return await reply({
+        return reply({
           text:
             '📊 *Ranking de WaguriCoins*\n\n' +
-            'Nadie tiene monedas todavía.\n' +
-            '¡Sé el primero en utilizar *.work*!'
+            'Nadie tiene monedas todavía. ¡Usa *.work*!'
         })
       }
 
       const medallas = [
-        '🥇',
-        '🥈',
-        '🥉',
-        '4️⃣',
-        '5️⃣',
-        '6️⃣',
-        '7️⃣',
-        '8️⃣',
-        '9️⃣',
-        '🔟'
+        '🥇', '🥈', '🥉', '4️⃣', '5️⃣',
+        '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'
       ]
 
       let texto = '🏆 *TOP 10 - WAGURICOINS* 🏆\n'
