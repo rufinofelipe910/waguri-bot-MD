@@ -1,143 +1,129 @@
 import { db } from '../../database/db.js'
 
-function cleanJid(jid = '') {
-  if (!jid) return ''
+function normalizeJid(jid = '') {
+  return String(jid)
+    .split(':')[0]
+    .split('@')[0]
+}
 
-  const atIndex = jid.lastIndexOf('@')
+function cleanName(name) {
+  if (!name || typeof name !== 'string') return ''
 
-  if (atIndex === -1) return jid.split(':')[0]
+  name = name.trim()
 
-  const userPart = jid.slice(0, atIndex).split(':')[0]
-  const domainPart = jid.slice(atIndex + 1)
+  // Evitar mostrar números como nombres
+  if (/^\+?\d+$/.test(name)) return ''
 
-  return `${userPart}@${domainPart}`
+  return name
 }
 
 function getBalance(value) {
-  const number = Number(value)
+  const number = Number(value ?? 0)
 
   return Number.isFinite(number) ? number : 0
-}
-
-function getUserData(user) {
-  let data = user
-
-  // Por si los datos vienen directamente como JSON
-  if (typeof user.data === 'string') {
-    try {
-      data = JSON.parse(user.data)
-    } catch {
-      data = user
-    }
-  }
-
-  return {
-    bolsillo: getBalance(data.bolsillo ?? user.bolsillo),
-    banco: getBalance(data.banco ?? user.banco)
-  }
-}
-
-function normalizeName(name) {
-  if (!name || typeof name !== 'string') return ''
-
-  return name.trim()
 }
 
 export default {
   name: ['top', 'ranking', 'leaderboard', 'lb'],
 
-  description: 'Muestra el ranking de usuarios con más WaguriCoins en el grupo',
+  description: 'Muestra el ranking de usuarios con más WaguriCoins',
 
   category: 'economy',
 
   ownerOnly: false,
 
-  async run({ sock, from, reply, react }) {
+  async run({ sock, from, reply, react, pushName, sender }) {
     try {
-      // Obtener participantes del grupo
+      // Obtener información del grupo
       const metadata = await sock.groupMetadata(from)
 
       const participants = metadata.participants || []
 
-      // Crear un mapa de nombres
-      const names = new Map()
+      if (!participants.length) {
+        return await reply({
+          text: '❌ No se pudieron obtener los participantes del grupo.'
+        })
+      }
+
+      // Mapa de participantes
+      const participantMap = new Map()
 
       for (const participant of participants) {
-        const name =
-          normalizeName(participant.name) ||
-          normalizeName(participant.notify) ||
-          normalizeName(participant.verifiedName)
+        const identifiers = [
+          participant.id,
+          participant.phoneNumber,
+          participant.lid
+        ].filter(Boolean)
 
-        if (name) {
-          names.set(cleanJid(participant.id), name)
-        }
-
-        // Compatibilidad con cuentas que utilizan LID
-        if (participant.phoneNumber && name) {
-          names.set(cleanJid(participant.phoneNumber), name)
-        }
-      }
-
-      // Obtener contactos disponibles
-      const contacts = sock.store?.contacts || sock.contacts || {}
-
-      for (const [jid, contact] of Object.entries(contacts)) {
-        const name =
-          normalizeName(contact.name) ||
-          normalizeName(contact.notify) ||
-          normalizeName(contact.verifiedName)
-
-        if (name && !names.has(cleanJid(jid))) {
-          names.set(cleanJid(jid), name)
+        for (const jid of identifiers) {
+          participantMap.set(normalizeJid(jid), {
+            ...participant,
+            originalJid: participant.id
+          })
         }
       }
 
-      // Obtener todos los usuarios de la base de datos
+      // Obtener usuarios de SQLite
       const allUsers = db.getAllUsers()
 
-      if (!allUsers || allUsers.length === 0) {
+      if (!allUsers.length) {
         return await reply({
-          text: '📊 *Ranking de WaguriCoins*\n\nNo hay datos de usuarios todavía.'
+          text: '📊 *Ranking de WaguriCoins*\n\nTodavía no hay usuarios registrados.'
         })
       }
 
       // Construir ranking
       const ranking = allUsers
         .map(user => {
-          const jid = cleanJid(user.jid || user.id)
-
-          const { bolsillo, banco } = getUserData(user)
+          const bolsillo = getBalance(user.bolsillo)
+          const banco = getBalance(user.banco)
 
           return {
-            jid,
+            jid: user.jid,
+            id: normalizeJid(user.jid),
             bolsillo,
             banco,
             total: bolsillo + banco
           }
         })
 
-        // Solo usuarios del grupo
-        .filter(user => {
-          return (
-            participants.some(p => {
-              return (
-                cleanJid(p.id) === user.jid ||
-                cleanJid(p.phoneNumber) === user.jid
-              )
-            }) &&
-            user.total > 0
-          )
+        // Relacionar usuarios de SQLite con participantes
+        .map(user => {
+          const participant = participantMap.get(user.id)
+
+          if (!participant) return null
+
+          let nombre =
+            cleanName(participant.name) ||
+            cleanName(participant.notify) ||
+            cleanName(participant.verifiedName)
+
+          // Aprovechar el nombre del mensaje que ejecuta el comando
+          if (
+            user.id === normalizeJid(sender) &&
+            cleanName(pushName)
+          ) {
+            nombre = cleanName(pushName)
+          }
+
+          return {
+            ...user,
+            nombre: nombre || 'Usuario de WhatsApp',
+            mention: participant.originalJid
+          }
         })
+
+        .filter(user => user && user.total > 0)
 
         .sort((a, b) => b.total - a.total)
 
         .slice(0, 10)
 
-      if (ranking.length === 0) {
+      if (!ranking.length) {
         return await reply({
           text:
             '📊 *Ranking de WaguriCoins*\n\n' +
-            'Nadie tiene monedas todavía.\n\n' +
+            'Nadie tiene monedas todavía.\n' +
             '¡Sé el primero en utilizar *.work*!'
         })
       }
@@ -156,48 +142,27 @@ export default {
       ]
 
       let texto = '🏆 *TOP 10 - WAGURICOINS* 🏆\n'
-      texto += '╭━━━━━━━━━━━━━━━━━━╮\n'
-      texto += `│ 👥 Grupo: ${metadata.subject}\n`
-      texto += `│ 📊 Usuarios: ${ranking.length}\n`
-      texto += '╰━━━━━━━━━━━━━━━━━━╯\n\n'
+      texto += '╭━━━━━━━━━━━━━━━━━━━━╮\n'
+      texto += `│ 🌸 ${metadata.subject || 'Grupo'}\n`
+      texto += '╰━━━━━━━━━━━━━━━━━━━━╯\n\n'
 
       for (let i = 0; i < ranking.length; i++) {
         const user = ranking[i]
 
-        const posicion = medallas[i]
-
-        // Buscar nombre real
-        let nombre = names.get(user.jid)
-
-        // Intentar obtenerlo mediante getName si está disponible
-        if (!nombre && typeof sock.getName === 'function') {
-          try {
-            nombre = normalizeName(sock.getName(user.jid))
-          } catch {}
-        }
-
-        // Último recurso
-        nombre = nombre || 'Usuario desconocido'
-
-        texto += `${posicion} *${nombre}*\n`
+        texto += `${medallas[i]} *${user.nombre}*\n`
         texto += `   💰 *${user.total.toLocaleString('es-ES')}* WaguriCoins\n`
         texto += `   👜 Bolsillo: ${user.bolsillo.toLocaleString('es-ES')}\n`
         texto += `   🏦 Banco: ${user.banco.toLocaleString('es-ES')}\n\n`
       }
 
-      texto += '━━━━━━━━━━━━━━━━━━\n'
+      texto += '━━━━━━━━━━━━━━━━━━━━\n'
       texto += '✨ _Waguri Bot MD | Rey Rufino_'
 
       if (react) await react('🏆')
 
-      // Mantener las menciones de WhatsApp
-      const mentions = ranking
-        .map(user => user.jid)
-        .filter(jid => jid.includes('@'))
-
       await reply({
         text: texto,
-        mentions
+        mentions: ranking.map(user => user.mention)
       })
 
     } catch (error) {
