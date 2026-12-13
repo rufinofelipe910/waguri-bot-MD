@@ -1,34 +1,67 @@
 import axios from "axios";
-import { generateWAMessageFromContent, generateWAMessage, delay } from "@whiskeysockets/baileys";
+import {
+  generateWAMessageFromContent,
+  generateWAMessage,
+  delay
+} from "@whiskeysockets/baileys";
+
+const API_URL = "https://api.evogb.org/search/pinterestv2";
+const API_KEY = "evogb-ZZCObxwB";
 
 async function sendAlbumMessage(sock, jid, medias, options = {}) {
-  if (medias.length < 2) throw new RangeError("Se necesitan al menos 2 imágenes para un álbum")
-  const caption = options.caption || ""
-  const quoted  = options.quoted || null
+  if (medias.length < 2) {
+    throw new RangeError("Se necesitan al menos 2 imágenes.");
+  }
+
+  const caption = options.caption || "";
+  const quoted = options.quoted || null;
 
   const album = generateWAMessageFromContent(
     jid,
-    { messageContextInfo: {}, albumMessage: { expectedImageCount: medias.length } },
+    {
+      messageContextInfo: {},
+      albumMessage: {
+        expectedImageCount: medias.length
+      }
+    },
     quoted ? { quoted } : {}
-  )
+  );
 
-  await sock.relayMessage(album.key.remoteJid, album.message, { messageId: album.key.id })
+  await sock.relayMessage(
+    album.key.remoteJid,
+    album.message,
+    { messageId: album.key.id }
+  );
 
   for (let i = 0; i < medias.length; i++) {
-    const { type, data } = medias[i]
     const img = await generateWAMessage(
-      album.key.remoteJid,
-      { [type]: data, ...(i === 0 ? { caption } : {}) },
-      { upload: sock.waUploadToServer }
-    )
+      jid,
+      {
+        image: medias[i].data,
+        ...(i === 0 ? { caption } : {})
+      },
+      {
+        upload: sock.waUploadToServer
+      }
+    );
+
     img.message.messageContextInfo = {
-      messageAssociation: { associationType: 1, parentMessageKey: album.key }
-    }
-    await sock.relayMessage(img.key.remoteJid, img.message, { messageId: img.key.id })
-    await delay(500)
+      messageAssociation: {
+        associationType: 1,
+        parentMessageKey: album.key
+      }
+    };
+
+    await sock.relayMessage(
+      img.key.remoteJid,
+      img.message,
+      { messageId: img.key.id }
+    );
+
+    await delay(700);
   }
 
-  return album
+  return album;
 }
 
 export default {
@@ -39,66 +72,131 @@ export default {
 
   async run({ sock, from, msg, text, usedPrefix, react, reply }) {
     try {
-      await react("⏳")
+      await react("⏳");
 
-      if (!text) return await reply({
-        text:
-          `✨ ═══ 🌈 *PINTEREST* 🌈 ═══ ✨\n\n` +
-          `❌ Debes escribir qué buscar.\n\n` +
-          `💡 *Uso:*\n` +
-          `  ✦ ${usedPrefix}pinterest goku\n` +
-          `  ✦ ${usedPrefix}pin anime wallpaper\n\n` +
-          `⚔️ _Waguri bot MD | Rey Rufino_`
-      })
+      if (!text || !text.trim()) {
+        await react("❌");
+
+        return await reply({
+          text:
+            `✨ ═══ 🌈 *PINTEREST* 🌈 ═══ ✨\n\n` +
+            `❌ Debes escribir qué buscar.\n\n` +
+            `💡 *Uso:*\n` +
+            `✦ ${usedPrefix}pinterest Milo J\n` +
+            `✦ ${usedPrefix}pin anime wallpaper\n\n` +
+            `⚔️ _Waguri bot MD | Rey Rufino_`
+        });
+      }
 
       await reply({
         text:
           `✨ ═══ 🌈 *PINTEREST* 🌈 ═══ ✨\n\n` +
           `🔍 _Buscando imágenes de_ *${text}*...\n` +
           `⏳ _Espera un momento..._`
-      })
+      });
 
-      const res = await axios.get(`https://api.alyacore.xyz/search/pinterest`, {
-        params: { query: text, key: "Duarte-zz12" },
-        timeout: 10000
-      })
+      // Consultar API
+      const { data } = await axios.get(API_URL, {
+        params: {
+          key: API_KEY,
+          q: text.trim()
+        },
+        timeout: 30000
+      });
 
-      const data = res.data
+      // Validar respuesta
+      if (
+        !data ||
+        data.status !== true ||
+        !data.response ||
+        !Array.isArray(data.response.pins)
+      ) {
+        throw new Error(
+          "La API no devolvió resultados válidos."
+        );
+      }
 
-      if (!data.status || !Array.isArray(data.data) || data.data.length < 2) {
+      // Obtener imágenes originales
+      const images = data.response.pins
+        .map(pin => ({
+          url:
+            pin.media?.images?.orig?.url ||
+            pin.media?.images?.large?.url,
+          title: pin.title || "Pinterest"
+        }))
+        .filter(item =>
+          typeof item.url === "string" &&
+          item.url.startsWith("https://")
+        )
+        .slice(0, 10);
+
+      if (images.length < 2) {
+        await react("❌");
+
         return await reply({
           text:
             `✨ ═══ 🌈 *PINTEREST* 🌈 ═══ ✨\n\n` +
-            `❌ No se encontraron imágenes para *${text}*.\n\n` +
+            `❌ No se encontraron suficientes imágenes para *${text}*.\n\n` +
             `⚔️ _Waguri bot MD | Rey Rufino_`
-        })
+        });
       }
 
-      const total  = Math.min(data.data.length, 10)
-      const images = data.data.slice(0, total).map(img => ({
+      // Preparar álbum
+      const medias = images.map(item => ({
         type: "image",
-        data: { url: img.hd }
-      }))
+        data: {
+          url: item.url
+        }
+      }));
 
       const caption =
         `✨ ═══ 🌈 *PINTEREST* 🌈 ═══ ✨\n\n` +
         `🔎 *Búsqueda:* ${text}\n` +
-        `🖼️ *Imágenes:* ${total}\n\n` +
-        `⚔️ _Waguri bot MD | Rey Rufino_`
+        `🖼️ *Imágenes:* ${medias.length}\n` +
+        `🌐 *Fuente:* Pinterest\n\n` +
+        `⚔️ _Waguri bot MD | Rey Rufino_`;
 
-      await sendAlbumMessage(sock, from, images, { caption, quoted: msg })
+      // Enviar álbum
+      await sendAlbumMessage(
+        sock,
+        from,
+        medias,
+        {
+          caption,
+          quoted: msg
+        }
+      );
 
-      await react("✅")
+      await react("✅");
 
     } catch (error) {
-      await react("❌")
+      await react("❌");
+
+      console.error(
+        "ERROR PINTEREST:",
+        error.response?.data || error
+      );
+
+      let errorMessage = error.message;
+
+      if (error.response?.status === 401) {
+        errorMessage = "API Key incorrecta o no autorizada.";
+      } else if (error.response?.status === 403) {
+        errorMessage = "Acceso denegado por la API.";
+      } else if (error.response?.status === 404) {
+        errorMessage = "Endpoint de Pinterest no encontrado.";
+      } else if (error.response?.status === 429) {
+        errorMessage = "Demasiadas solicitudes. Inténtalo más tarde.";
+      } else if (error.code === "ECONNABORTED") {
+        errorMessage = "Tiempo de espera agotado.";
+      }
+
       await reply({
         text:
           `✨ ═══ 🌈 *PINTEREST* 🌈 ═══ ✨\n\n` +
-          `❌ *Error:* ${error.message}\n\n` +
+          `❌ *Error:* ${errorMessage}\n\n` +
           `🌸 _Waguri bot MD | Rey Rufino_`
-      })
-      console.error("Error en pinterest:", error)
+      });
     }
   }
-}
+};
