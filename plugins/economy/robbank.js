@@ -1,7 +1,7 @@
 import { db } from '../../database/db.js'
 
 const COOLDOWN = 30 * 60 * 1000 // 30 minutos
-const PROBABILIDAD_EXITO = 0.15 // 15% de éxito (muy difícil)
+const PROBABILIDAD_EXITO = 0.40 // 40% de éxito
 const MIN_BANCO_VICTIMA = 5000 // El usuario elegido al azar necesita al menos esto en el banco
 const PORCENTAJE_ROBO_BANCO = [0.15, 0.35] // Roba entre 15% y 35% del banco de la víctima
 const MULTA_FALLO = [800, 2000] // Si la policía te atrapa atracando el banco
