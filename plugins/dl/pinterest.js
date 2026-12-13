@@ -95,11 +95,11 @@ export default {
           `⏳ _Espera un momento..._`
       });
 
-      // Consultar API
+      // Consultar API con el parámetro correcto: query
       const { data } = await axios.get(API_URL, {
         params: {
           key: API_KEY,
-          q: text.trim()
+          query: text.trim()
         },
         timeout: 30000
       });
@@ -111,9 +111,7 @@ export default {
         !data.response ||
         !Array.isArray(data.response.pins)
       ) {
-        throw new Error(
-          "La API no devolvió resultados válidos."
-        );
+        throw new Error("La API no devolvió resultados válidos.");
       }
 
       // Obtener imágenes originales
@@ -179,7 +177,9 @@ export default {
 
       let errorMessage = error.message;
 
-      if (error.response?.status === 401) {
+      if (error.response?.status === 400) {
+        errorMessage = "La API rechazó la consulta. Comprueba los parámetros.";
+      } else if (error.response?.status === 401) {
         errorMessage = "API Key incorrecta o no autorizada.";
       } else if (error.response?.status === 403) {
         errorMessage = "Acceso denegado por la API.";
