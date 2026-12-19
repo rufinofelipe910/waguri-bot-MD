@@ -194,7 +194,7 @@ export default {
 
       if (action === 'contratar') {
         const employee = getMention(msg)
-        const salary = Number(args[1] || 0)
+const salary = Number(args.at(-1) || 0)
 
         if (!employee) {
           return await reply({
