@@ -390,7 +390,7 @@ function clearSession(key) {
 /* ─────────────── Comando ─────────────── */
 
 export default {
-  name: ["audiosticker", "stickeraudio", "astick"],
+  name: ["audiosticker", "as", "astick"],
   description: "Crea un sticker con sonido (imagen/video/sticker + audio).",
   category: "stickers",
   ownerOnly: false,
