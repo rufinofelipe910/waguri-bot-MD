@@ -340,7 +340,7 @@ async function sendAudioSticker(sock, chat, stickerBuffer, audioMsg) {
 /* ─────────────── Comando ─────────────── */
 
 export default {
-  name: ["audiosticker", "stickeraudio", "astick"],
+  name: ["audiosticker", "stickeraudio", "as"],
   description: "Convierte un video en sticker con el audio del propio video.",
   category: "stickers",
   ownerOnly: false,
