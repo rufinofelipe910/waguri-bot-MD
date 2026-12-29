@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import Database from "better-sqlite3";
+
 import makeWASocket, {
   DisconnectReason,
   makeCacheableSignalKeyStore,
@@ -9,165 +10,470 @@ import makeWASocket, {
   BufferJSON,
   proto,
 } from "@whiskeysockets/baileys";
+
 import pino from "pino";
 import { mkdir } from "fs/promises";
+
 import { log } from "./logger.js";
 import { db } from "../database/db.js";
-import { handleMessage, registerGroupCacheEvents } from "./messageHandler.js";
+import {
+  handleMessage,
+  registerGroupCacheEvents
+} from "./messageHandler.js";
 
 const SUBBOTS_DIR = "./sessions/subbots";
-if (!fs.existsSync(SUBBOTS_DIR)) fs.mkdirSync(SUBBOTS_DIR, { recursive: true });
+
+if (!fs.existsSync(SUBBOTS_DIR)) {
+  fs.mkdirSync(SUBBOTS_DIR, { recursive: true });
+}
 
 export const activeBots = new Map();
+
 const sockets = new Map();
+
 let mainSock = null;
 
 const logger = pino({ level: "silent" });
+
 const PAIRING_TIMEOUT_MS = 60_000;
 const CODE_TIMEOUT_MS = 45_000;
 
-// Lock en memoria para evitar que varios bots/subbots respondan
-// el mismo comando (ej: setprimary/delprimary) por duplicado.
 const claimedCmds = new Set();
 
+// ======================================================
+// UTILIDADES DE IDENTIFICACIÓN
+// ======================================================
+
+export function normalizeJid(jid) {
+  if (!jid || typeof jid !== "string") return "";
+
+  const clean = jid.trim();
+
+  if (!clean) return "";
+
+  const [user, server] = clean.split("@");
+
+  if (!user || !server) return "";
+
+  const normalizedUser = user.split(":")[0];
+
+  if (!normalizedUser) return "";
+
+  return `${normalizedUser}@${server}`;
+}
+
+export function getBotNumber(jid) {
+  const normalized = normalizeJid(jid);
+
+  if (!normalized) return "";
+
+  return normalized.split("@")[0];
+}
+
+function getSocketJid(sock) {
+  return normalizeJid(sock?.user?.id || "");
+}
+
+function getSocketLid(sock) {
+  return normalizeJid(sock?.user?.lid || "");
+}
+
+function esLabelGenerico(label) {
+  return (
+    !label ||
+    label === "Subbot" ||
+    label === "MAIN" ||
+    label.startsWith("SUB_")
+  );
+}
+
+// ======================================================
+// IDENTIFICACIÓN DE BOTS ACTIVOS
+// ======================================================
+
+export function getBotByJid(jid) {
+  const target = normalizeJid(jid);
+
+  if (!target) return null;
+
+  for (const [id, bot] of activeBots.entries()) {
+    const phone = normalizeJid(bot.jid);
+    const lid = normalizeJid(bot.lid);
+
+    if (target === phone || target === lid) {
+      return {
+        id,
+        ...bot
+      };
+    }
+  }
+
+  return null;
+}
+
+export function getBotById(id) {
+  const bot = activeBots.get(id);
+
+  if (!bot) return null;
+
+  return {
+    id,
+    ...bot
+  };
+}
+
+export function getActiveBotsSnapshot() {
+  return [...activeBots.entries()].map(([id, bot]) => ({
+    id,
+    label: bot.label || id,
+    jid: normalizeJid(bot.jid),
+    lid: normalizeJid(bot.lid),
+    status: bot.status || "offline",
+    isMain: !!bot.isMain
+  }));
+}
+
+export function getOnlineBots() {
+  return getActiveBotsSnapshot().filter(
+    bot => bot.status === "online"
+  );
+}
+
+// ======================================================
+// IDENTIFICAR EL SOCKET QUE PROCESA EL MENSAJE
+// ======================================================
+
+export function getBotIdentity(sock) {
+  const jid = getSocketJid(sock);
+  const lid = getSocketLid(sock);
+
+  for (const [id, bot] of activeBots.entries()) {
+    const botJid = normalizeJid(bot.jid);
+    const botLid = normalizeJid(bot.lid);
+
+    if (
+      (jid && jid === botJid) ||
+      (lid && lid === botLid)
+    ) {
+      return {
+        id,
+        jid: botJid,
+        lid: botLid,
+        label: bot.label,
+        status: bot.status,
+        isMain: !!bot.isMain
+      };
+    }
+  }
+
+  return null;
+}
+
+// ======================================================
+// CONTROL DEL BOT PRIMARIO
+// ======================================================
+
+export function getPrimaryBot(groupJid) {
+  const primary = db.getPrimary(groupJid);
+
+  if (!primary) return null;
+
+  const normalized = normalizeJid(
+    primary.includes("@")
+      ? primary
+      : `${primary}@s.whatsapp.net`
+  );
+
+  return getBotByJid(normalized);
+}
+
+export function isPrimaryBot(sock, groupJid) {
+  const primary = db.getPrimary(groupJid);
+
+  if (!primary) return true;
+
+  const identity = getBotIdentity(sock);
+
+  if (!identity) return false;
+
+  const normalizedPrimary = normalizeJid(
+    primary.includes("@")
+      ? primary
+      : `${primary}@s.whatsapp.net`
+  );
+
+  return (
+    identity.jid === normalizedPrimary ||
+    identity.lid === normalizedPrimary
+  );
+}
+
+export function canBotRespond(sock, groupJid) {
+  return isPrimaryBot(sock, groupJid);
+}
+
+// ======================================================
+// CONTROL DE COMANDOS DUPLICADOS
+// ======================================================
+
 export function claimOnce(msgId) {
+  if (!msgId) return false;
+
   if (claimedCmds.has(msgId)) return false;
+
   claimedCmds.add(msgId);
-  setTimeout(() => claimedCmds.delete(msgId), 30_000);
+
+  setTimeout(() => {
+    claimedCmds.delete(msgId);
+  }, 30_000);
+
   return true;
 }
 
+// ======================================================
+// RECONEXIONES
+// ======================================================
+
 function backoffDelay(attempt) {
   const base = 5000;
-  const capped = Math.min(60_000, base * Math.pow(1.6, Math.min(attempt, 8)));
+
+  const capped = Math.min(
+    60_000,
+    base * Math.pow(1.6, Math.min(attempt, 8))
+  );
+
   return capped + Math.random() * 1500;
 }
 
 function isSessionRegistered(sessionDir) {
   const dbPath = path.join(sessionDir, "auth.db");
+
   if (!fs.existsSync(dbPath)) return false;
+
   try {
-    const authDb = new Database(dbPath, { readonly: true, fileMustExist: true });
-    const row = authDb.prepare("SELECT data FROM auth WHERE id = ?").get("creds");
+    const authDb = new Database(dbPath, {
+      readonly: true,
+      fileMustExist: true
+    });
+
+    const row = authDb
+      .prepare("SELECT data FROM auth WHERE id = ?")
+      .get("creds");
+
     authDb.close();
+
     if (!row) return false;
+
     const creds = JSON.parse(row.data);
+
     return !!creds.registered;
+
   } catch {
     return false;
   }
 }
 
-function esLabelGenerico(label) {
-  return !label || label === "Subbot" || label === "MAIN" || label.startsWith("SUB_");
-}
+// ======================================================
+// AUTENTICACIÓN SQLITE
+// ======================================================
 
 async function useSQLiteAuthState(sessionDir) {
   if (!fs.existsSync(sessionDir)) {
     fs.mkdirSync(sessionDir, { recursive: true });
   }
 
-  const authDb = new Database(path.join(sessionDir, "auth.db"));
+  const authDb = new Database(
+    path.join(sessionDir, "auth.db")
+  );
+
   authDb.pragma("journal_mode = WAL");
-  authDb.exec(`CREATE TABLE IF NOT EXISTS auth (id TEXT PRIMARY KEY, data TEXT)`);
+
+  authDb.exec(`
+    CREATE TABLE IF NOT EXISTS auth (
+      id TEXT PRIMARY KEY,
+      data TEXT
+    )
+  `);
 
   const readData = (id) => {
-    const row = authDb.prepare("SELECT data FROM auth WHERE id = ?").get(id);
-    return row ? JSON.parse(row.data, BufferJSON.reviver) : null;
+    const row = authDb
+      .prepare("SELECT data FROM auth WHERE id = ?")
+      .get(id);
+
+    return row
+      ? JSON.parse(row.data, BufferJSON.reviver)
+      : null;
   };
 
   const writeData = (data, id) => {
     authDb
-      .prepare("INSERT OR REPLACE INTO auth (id, data) VALUES (?, ?)")
-      .run(id, JSON.stringify(data, BufferJSON.replacer));
+      .prepare(`
+        INSERT OR REPLACE INTO auth (id, data)
+        VALUES (?, ?)
+      `)
+      .run(
+        id,
+        JSON.stringify(data, BufferJSON.replacer)
+      );
   };
 
-  const removeData = (id) => authDb.prepare("DELETE FROM auth WHERE id = ?").run(id);
+  const removeData = (id) => {
+    authDb
+      .prepare("DELETE FROM auth WHERE id = ?")
+      .run(id);
+  };
 
   let creds = readData("creds") || initAuthCreds();
 
   return {
     state: {
       creds,
+
       keys: {
         get: async (type, ids) => {
           const data = {};
+
           ids.forEach((id) => {
             let value = readData(`${type}-${id}`);
-            if (type === "app-state-sync-key" && value) {
-              value = proto.Message.AppStateSyncKeyData.fromObject(value);
+
+            if (
+              type === "app-state-sync-key" &&
+              value
+            ) {
+              value =
+                proto.Message.AppStateSyncKeyData.fromObject(
+                  value
+                );
             }
+
             data[id] = value;
           });
+
           return data;
         },
+
         set: async (data) => {
-          for (const cat in data) {
-            for (const id in data[cat]) {
-              const val = data[cat][id];
-              if (val) {
-                writeData(val, `${cat}-${id}`);
+          for (const category in data) {
+            for (const id in data[category]) {
+              const value = data[category][id];
+
+              if (value) {
+                writeData(
+                  value,
+                  `${category}-${id}`
+                );
               } else {
-                removeData(`${cat}-${id}`);
+                removeData(`${category}-${id}`);
               }
             }
           }
-        },
-      },
+        }
+      }
     },
+
     saveCreds: () => writeData(creds, "creds"),
-    closeDb: () => { try { authDb.close(); } catch {} },
+
+    closeDb: () => {
+      try {
+        authDb.close();
+      } catch {}
+    }
   };
 }
 
+// ======================================================
+// REGISTRAR BOT PRINCIPAL
+// ======================================================
+
 export function registerMainBot(sock, label = "MAIN") {
   mainSock = sock;
-  const rawJid = sock.user?.id || "";
-  const jid = rawJid ? rawJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : "";
+
+  const jid = getSocketJid(sock);
+  const lid = getSocketLid(sock);
+
   const status = jid ? "online" : "connecting";
 
-  const rawLid = sock.user?.lid || "";
-  const lid = rawLid ? rawLid.split(":")[0] : "";
+  const existing = jid
+    ? db.getBot(jid)
+    : null;
 
-  const existing = jid ? db.getBot(jid) : null;
-  const labelFinal = !esLabelGenerico(existing?.label) ? existing.label : label;
+  const labelFinal = !esLabelGenerico(existing?.label)
+    ? existing.label
+    : label;
 
-  activeBots.set("main", { label: labelFinal, jid, status, isMain: true, lid });
+  activeBots.set("main", {
+    label: labelFinal,
+    jid,
+    lid,
+    status,
+    isMain: true
+  });
 
   if (jid) {
-    const oldMains = db.getAllBots().filter(b => b.isMain && b.jid !== jid);
+    const oldMains = db.getAllBots().filter(
+      bot => bot.isMain && bot.jid !== jid
+    );
+
     for (const old of oldMains) {
-      db.setBot(old.jid, { isMain: false, status: "offline" }, true);
+      db.setBot(
+        old.jid,
+        {
+          isMain: false,
+          status: "offline"
+        },
+        true
+      );
     }
 
-    db.setBot(jid, { label: labelFinal, jid, status, isMain: true, lid });
-    global.mainBotNum = jid.split("@")[0];
+    db.setBot(jid, {
+      label: labelFinal,
+      jid,
+      lid,
+      status,
+      isMain: true
+    });
+
+    global.mainBotNum = getBotNumber(jid);
   }
 
   if (!jid) {
-    sock.ev.on("connection.update", ({ connection }) => {
-      if (connection === "open") {
+    sock.ev.on(
+      "connection.update",
+      ({ connection }) => {
+        if (connection !== "open") return;
+
         mainSock = sock;
-        const currentRawJid = sock.user?.id || "";
-        const currentJid = currentRawJid ? currentRawJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : "";
-        const currentRawLid = sock.user?.lid || "";
-        const currentLid = currentRawLid ? currentRawLid.split(":")[0] : "";
 
-        if (currentJid) {
-          const oldMains = db.getAllBots().filter(b => b.isMain && b.jid !== currentJid);
-          for (const old of oldMains) {
-            db.setBot(old.jid, { isMain: false, status: "offline" }, true);
-          }
+        const currentJid = getSocketJid(sock);
+        const currentLid = getSocketLid(sock);
 
-          const existingNow = db.getBot(currentJid);
-          const labelFinalNow = !esLabelGenerico(existingNow?.label) ? existingNow.label : label;
+        if (!currentJid) return;
 
-          activeBots.set("main", { label: labelFinalNow, jid: currentJid, status: "online", isMain: true, lid: currentLid });
-          db.setBot(currentJid, { label: labelFinalNow, jid: currentJid, status: "online", isMain: true, lid: currentLid });
-          global.mainBotNum = currentJid.split("@")[0];
-        }
+        const existingNow = db.getBot(currentJid);
+
+        const labelNow = !esLabelGenerico(existingNow?.label)
+          ? existingNow.label
+          : label;
+
+        activeBots.set("main", {
+          label: labelNow,
+          jid: currentJid,
+          lid: currentLid,
+          status: "online",
+          isMain: true
+        });
+
+        db.setBot(currentJid, {
+          label: labelNow,
+          jid: currentJid,
+          lid: currentLid,
+          status: "online",
+          isMain: true
+        });
+
+        global.mainBotNum = getBotNumber(currentJid);
       }
-    });
+    );
   }
 }
 
@@ -176,379 +482,370 @@ export function getMainSock() {
 }
 
 export function getAllSockets() {
-  const lista = [];
-  if (mainSock) lista.push(mainSock);
-  for (const entry of sockets.values()) {
-    if (entry?.sock) lista.push(entry.sock);
+  const list = [];
+
+  if (mainSock) {
+    list.push(mainSock);
   }
-  return lista;
+
+  for (const entry of sockets.values()) {
+    if (entry?.sock) {
+      list.push(entry.sock);
+    }
+  }
+
+  return list;
 }
 
-export function getActiveBotsSnapshot() {
-  const snapshot = [];
-  for (const [key, value] of activeBots.entries()) {
-    snapshot.push({ id: key, ...value });
-  }
-  return snapshot;
-}
+// ======================================================
+// ACTUALIZAR ESTADO DE LOS BOTS
+// ======================================================
 
 export function updateBotStatus(id, data) {
   const current = activeBots.get(id) || {};
-  activeBots.set(id, { ...current, ...data });
 
-  const targetKey = data.jid || id;
+  const updated = {
+    ...current,
+    ...data
+  };
+
+  if (updated.jid) {
+    updated.jid = normalizeJid(updated.jid);
+  }
+
+  if (updated.lid) {
+    updated.lid = normalizeJid(updated.lid);
+  }
+
+  activeBots.set(id, updated);
+
+  const targetKey = updated.jid || id;
+
   const existing = db.getBot(targetKey);
 
-  if (!esLabelGenerico(existing?.label) && data.label) {
-    delete data.label;
+  if (
+    !esLabelGenerico(existing?.label) &&
+    data.label
+  ) {
+    updated.label = existing.label;
   }
 
-  if (data.jid) {
+  if (updated.jid) {
     db.deleteBot(id);
-    db.setBot(data.jid, data);
+    db.setBot(updated.jid, updated);
   } else {
-    db.setBot(id, data);
+    db.setBot(id, updated);
   }
 }
 
-export function removeSubbot(id) {
-  const entry = sockets.get(id);
-  if (entry) {
-    try { entry.closeDb?.(); } catch {}
-    try { entry.sock?.end?.(new Error("removed")); } catch {}
-    try { entry.sock?.ws?.close?.(); } catch {}
-    sockets.delete(id);
-  }
-  const botData = activeBots.get(id);
-  activeBots.delete(id);
-  if (botData && botData.jid) {
-    db.deleteBot(botData.jid);
-  }
-  db.deleteBot(id);
-  const sessionDir = `${SUBBOTS_DIR}/${id}`;
-  if (fs.existsSync(sessionDir)) {
-    fs.rmSync(sessionDir, { recursive: true, force: true });
-    log.warn(`[MANAGER] Sesión de ${id} eliminada por completo`);
-  }
-}
+export async function removeSubbot(id) {
+  if (!id) return false;
 
-function handleSockExit(id) {
-  sockets.delete(id);
-  const sessionDir2 = `${SUBBOTS_DIR}/${id}`;
-
-  if (isSessionRegistered(sessionDir2)) {
-    log.info(`[MANAGER] Reconectando subbot ${id} en unos segundos...`);
-    setTimeout(() => launchSubbot(id), 5000 + Math.random() * 1500);
-  } else {
-    log.warn(`[MANAGER] ${id} nunca completó la vinculación — descartando sesión`);
-    const botData = activeBots.get(id);
-    activeBots.delete(id);
-    if (botData && botData.jid) {
-      db.deleteBot(botData.jid);
-    }
-    db.deleteBot(id);
-    if (fs.existsSync(sessionDir2)) {
-      fs.rmSync(sessionDir2, { recursive: true, force: true });
-    }
-  }
-}
-
-async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode = null, _attempt = 0, onError = null) {
-  await mkdir(sessionDir, { recursive: true });
-
-  const { state, saveCreds, closeDb } = await useSQLiteAuthState(sessionDir);
-  const { version } = await fetchLatestBaileysVersion();
-  const useCode = !!phoneNumber && !state.creds.registered;
-
-  let sock;
-  let connected = false;
-  let pendingMessages = [];
-  let pairingTimer = null;
-
-  function clearPairingTimer() {
-    if (pairingTimer) {
-      clearTimeout(pairingTimer);
-      pairingTimer = null;
-    }
-  }
-
-  async function flushPending() {
-    const queue = pendingMessages.splice(0);
-    for (const msg of queue) {
-      handleMessage(sock, msg, id.toUpperCase()).catch(() => {});
-    }
-  }
+  const sock = sockets.get(id);
 
   try {
-    sock = makeWASocket({
-      version,
-      auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
-      },
-      printQRInTerminal: false,
-      logger,
-      browser: ["Ubuntu", "Chrome", "20.0.04"],
-      syncFullHistory: false,
-      markOnlineOnConnect: false,
-      generateHighQualityLinkPreview: false,
-      connectTimeoutMs: 60000,
-      keepAliveIntervalMs: 25000,
-      retryRequestDelayMs: 3000,
-      defaultQueryTimeoutMs: 60000,
+    if (sock) {
+      sock.ev.removeAllListeners("connection.update");
+      sock.ev.removeAllListeners("messages.upsert");
+
+      try {
+        await sock.logout();
+      } catch {}
+
+      sockets.delete(id);
+    }
+
+    activeBots.delete(id);
+    db.deleteBot(id);
+
+    return true;
+  } catch (error) {
+    console.error(`[SUBBOT] Error eliminando ${id}:`, error);
+    return false;
+  }
+}
+
+async function handleSockExit(id, sock, reason = "unknown") {
+  if (!id || !sock) return;
+
+  const currentSocket = sockets.get(id);
+
+  // Evita que una conexión antigua modifique el estado de una nueva.
+  if (currentSocket && currentSocket !== sock) return;
+
+  console.log(`[SUBBOT] ${id} desconectado. Motivo: ${reason}`);
+
+  sockets.delete(id);
+
+  const existing = activeBots.get(id);
+
+  if (existing) {
+    updateBotStatus(id, {
+      ...existing,
+      status: "offline",
+      isMain: false
     });
-  } catch (e) {
-    try { closeDb(); } catch {}
-    log.error(`[${id}] Error al crear socket: ${e.message}`);
-    if (onError) {
-      onError(e);
-      return;
-    }
-    setTimeout(() => startSubbotConnection(id, sessionDir, phoneNumber, onCode, _attempt + 1, onError), backoffDelay(_attempt));
-    return;
   }
+}
 
-  sockets.set(id, { sock, closeDb });
-  registerGroupCacheEvents(sock);
+export async function startSubbotConnection(id, options = {}) {
+  if (!id) throw new Error("ID del subbot no proporcionado");
 
-  if (useCode) {
-    await new Promise((r) => setTimeout(r, 3000));
-    try {
-      log.info(`[MANAGER] Pidiendo código de vinculación para ${phoneNumber} (${id})`);
-      let code = await sock.requestPairingCode(phoneNumber.replace(/\D/g, ""));
-      code = code?.match(/.{1,4}/g)?.join("-") || code;
-      log.info(`[MANAGER] Código generado para ${id}`);
-      onCode?.(code);
+  if (sockets.has(id)) {
+    const existingSocket = sockets.get(id);
 
-      pairingTimer = setTimeout(() => {
-        if (!connected) {
-          updateBotStatus(id, { status: "pairing_timeout" });
-          log.warn(`[MANAGER] Subbot ${id} no ingresó el código a tiempo`);
-          try { sock.end(new Error("pairing_timeout")); } catch {}
-          removeSubbot(id);
-        }
-      }, PAIRING_TIMEOUT_MS);
-    } catch (e) {
-      log.error(`[${id}] Error al pedir código: ${e.message}`);
-      try { closeDb(); } catch {}
-      sockets.delete(id);
-      onError?.(e);
-      return;
+    if (existingSocket?.user) {
+      return existingSocket;
     }
   }
 
-  sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
-    if (connection === "open") {
-      connected = true;
-      clearPairingTimer();
+  const {
+    printQR = false,
+    browser = ["Waguri Bot", "Chrome", "1.0.0"]
+  } = options;
 
-      const rawJid = sock.user?.id || "";
-      const jidLimpio = rawJid ? rawJid.split(":")[0].split("@")[0] + "@s.whatsapp.net" : "";
+  const { state, saveCreds } = await useSQLiteAuthState(id);
 
-      const rawLid = sock.user?.lid || "";
-      const lidLimpio = rawLid ? rawLid.split(":")[0] : "";
-
-      const pushName = sock.user?.name || sock.user?.verifiedName || "";
-
-      updateBotStatus(id, { jid: jidLimpio, status: "online", label: id.toUpperCase(), isMain: false, lid: lidLimpio, pushName });
-      await flushPending();
-    }
-
-    if (connection === "close") {
-      connected = false;
-      clearPairingTimer();
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      updateBotStatus(id, { status: "offline", jid: "" });
-      try { closeDb(); } catch {}
-      sockets.delete(id);
-
-      if (statusCode === DisconnectReason.loggedOut) {
-        log.warn(`[MANAGER] Subbot ${id} cerró sesión — eliminando...`);
-        removeSubbot(id);
-        return;
-      }
-
-      if (statusCode === DisconnectReason.connectionReplaced) {
-        return;
-      }
-
-      if (statusCode === DisconnectReason.badSession || statusCode === 403) {
-        log.warn(`[MANAGER] Subbot ${id} sesión inválida o bloqueada — eliminando...`);
-        removeSubbot(id);
-        return;
-      }
-
-      if (statusCode === DisconnectReason.restartRequired) {
-        startSubbotConnection(id, sessionDir, null, null, 0);
-        return;
-      }
-
-      setTimeout(() => startSubbotConnection(id, sessionDir, null, null, _attempt + 1), backoffDelay(_attempt));
-    }
+  const sock = makeWASocket({
+    auth: state,
+    printQRInTerminal: printQR,
+    browser,
+    logger: pino({ level: "silent" }),
+    markOnlineOnConnect: false,
+    syncFullHistory: false
   });
+
+  sockets.set(id, sock);
 
   sock.ev.on("creds.update", saveCreds);
 
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr && printQR) {
+      console.log(`[SUBBOT] QR disponible para ${id}`);
+    }
+
+    if (connection === "open") {
+      const identity = getBotIdentity(sock);
+
+      updateBotStatus(id, {
+        jid: identity.jid,
+        lid: identity.lid,
+        status: "online",
+        label: id.toUpperCase(),
+        isMain: false
+      });
+
+      console.log(`[SUBBOT] ${id} conectado correctamente`);
+    }
+
+    if (connection === "close") {
+      const statusCode =
+        lastDisconnect?.error?.output?.statusCode;
+
+      const shouldReconnect =
+        statusCode !== DisconnectReason.loggedOut &&
+        statusCode !== DisconnectReason.badSession;
+
+      await handleSockExit(id, sock, statusCode);
+
+      if (shouldReconnect) {
+        console.log(`[SUBBOT] Reconectando ${id}...`);
+
+        setTimeout(async () => {
+          try {
+            if (!sockets.has(id)) {
+              await startSubbotConnection(id, options);
+            }
+          } catch (error) {
+            console.error(
+              `[SUBBOT] Error reconectando ${id}:`,
+              error
+            );
+          }
+        }, backoffDelay(id));
+      } else {
+        console.log(
+          `[SUBBOT] ${id} necesita volver a vincularse`
+        );
+      }
+    }
+  });
+
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
+
     for (const msg of messages) {
       if (!msg.message) continue;
-      if (msg.key?.remoteJid === "status@broadcast") continue;
-      if (!connected) {
-        pendingMessages.push(msg);
-        continue;
-      }
-      handleMessage(sock, msg, id.toUpperCase()).catch(() => {});
-    }
-  });
-}
+      if (msg.key?.fromMe) continue;
 
-export function launchSubbot(id) {
-  if (sockets.has(id)) return;
-
-  const sessionDir = path.resolve(`${SUBBOTS_DIR}/${id}`);
-  if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
-
-  log.info(`[MANAGER] Lanzando subbot: ${id}`);
-
-  startSubbotConnection(id, sessionDir).catch((e) => {
-    log.error(`[MANAGER] Error lanzando ${id}: ${e.message}`);
-    handleSockExit(id);
-  });
-}
-
-export async function requestSubbotCode(id, phoneNumber, sock, from) {
-  const sessionDir = path.resolve(`${SUBBOTS_DIR}/${id}`);
-  if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
-
-  if (sockets.has(id)) {
-    removeSubbot(id);
-  }
-
-  return new Promise((resolve, reject) => {
-    let finished = false;
-
-    const timeout = setTimeout(() => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(cleanupTimeout);
-      log.warn(`[MANAGER] Timeout esperando código de ${id}`);
-      removeSubbot(id);
-      reject(new Error("Timeout esperando código"));
-    }, CODE_TIMEOUT_MS);
-
-    const cleanupTimeout = setTimeout(() => {
-      const bot = activeBots.get(id);
-      if (!bot || bot.status !== "online") {
-        log.warn(`[MANAGER] Subbot ${id} nunca se conectó — eliminado`);
-        removeSubbot(id);
-      }
-    }, 70_000 + CODE_TIMEOUT_MS);
-
-    const fail = (e) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timeout);
-      clearTimeout(cleanupTimeout);
-      removeSubbot(id);
-      reject(e instanceof Error ? e : new Error(String(e)));
-    };
-
-    startSubbotConnection(
-      id,
-      sessionDir,
-      phoneNumber,
-      (code) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timeout);
-        resolve(code);
-      },
-      0,
-      fail
-    ).catch(fail);
-
-    const checkOnline = setInterval(() => {
-      const bot = activeBots.get(id);
-      if (bot?.status === "online") {
-        clearInterval(checkOnline);
-        clearTimeout(cleanupTimeout);
-        const userNum = id.replace("sub_", "");
-        const userJid = bot.jid || `${userNum}@s.whatsapp.net`;
-        sock.sendMessage(from, {
-          text: `📍 *@${userNum} ha vinculado un subbot con éxito*\n` +
-            "> • Puedes usar *.delbot* para desvincularlo cuando quieras.",
-          mentions: [userJid]
-        }).catch(e => log.error(`[MANAGER] Error enviando mensaje de éxito: ${e.message}`));
-      }
-    }, 2000);
-
-    setTimeout(() => clearInterval(checkOnline), 75_000 + CODE_TIMEOUT_MS);
-  });
-}
-
-export function launchAllSubbots() {
-  if (!fs.existsSync(SUBBOTS_DIR)) return;
-  const dirs = fs.readdirSync(SUBBOTS_DIR, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name);
-
-  if (dirs.length === 0) return;
-
-  log.info(`[MANAGER] Relanzando ${dirs.length} subbot(s)...`);
-  for (const id of dirs) {
-    const sessionDir = path.resolve(`${SUBBOTS_DIR}/${id}`);
-    if (isSessionRegistered(sessionDir)) {
-      launchSubbot(id);
-    } else {
-      log.warn(`[MANAGER] ${id} nunca completó vinculación — eliminando sesión huérfana`);
-      fs.rmSync(sessionDir, { recursive: true, force: true });
-    }
-  }
-}
-
-// ─────────────────────────────────────────────
-// Reacción masiva a mensajes de canal
-// Todos los bots (principal + subbots) reaccionan
-// repartidos al azar dentro de `ventanaMs` (5 s por defecto).
-// Acepta `canalJid` directo o `invite` (como el manager anterior).
-// ─────────────────────────────────────────────
-export async function broadcastReaccionCanal({ canalJid, invite, serverId, emoji, ventanaMs = 5000 }) {
-  const bots = getAllSockets().filter((s) => s && s.user);
-
-  let jid = canalJid;
-  if (!jid && invite) {
-    for (const s of bots) {
       try {
-        const meta = await s.newsletterMetadata("invite", invite);
-        jid = meta?.id;
-        if (jid) break;
-      } catch {}
+        await handleMessage(
+          sock,
+          msg,
+          id.toUpperCase()
+        );
+      } catch (error) {
+        console.error(
+          `[SUBBOT] Error procesando mensaje (${id}):`,
+          error
+        );
+      }
     }
-  }
-
-  if (!jid) {
-    log.error("[MANAGER] broadcastReaccionCanal: no se pudo resolver el canal");
-    return { ok: 0, fail: bots.length, total: bots.length };
-  }
-
-  const tareas = bots.map(async (s) => {
-    await new Promise((r) => setTimeout(r, Math.random() * ventanaMs));
-    await s.newsletterReactMessage(jid, serverId, emoji);
   });
 
-  const resultados = await Promise.allSettled(tareas);
+  registerGroupCacheEvents(sock);
 
-  let ok = 0;
-  let fail = 0;
-  for (const r of resultados) {
-    if (r.status === "fulfilled") {
-      ok++;
-    } else {
-      fail++;
-      log.error(`[MANAGER] Bot falló al reaccionar al canal: ${r.reason?.message}`);
+  return sock;
+}
+
+export async function launchSubbot(id, options = {}) {
+  if (!id) {
+    throw new Error("Debes proporcionar el ID del subbot");
+  }
+
+  try {
+    if (sockets.has(id)) {
+      const current = sockets.get(id);
+
+      if (current?.user) {
+        return current;
+      }
+    }
+
+    return await startSubbotConnection(id, options);
+  } catch (error) {
+    console.error(
+      `[SUBBOT] No se pudo iniciar ${id}:`,
+      error
+    );
+
+    throw error;
+  }
+}
+
+export async function requestSubbotCode(id, phoneNumber) {
+  if (!id) {
+    throw new Error("ID del subbot no proporcionado");
+  }
+
+  if (!phoneNumber) {
+    throw new Error("Número de teléfono no proporcionado");
+  }
+
+  try {
+    const sock = sockets.get(id);
+
+    if (!sock) {
+      throw new Error(
+        `El subbot ${id} no tiene una conexión iniciada`
+      );
+    }
+
+    if (sock.authState?.creds?.registered) {
+      throw new Error(
+        `El subbot ${id} ya está vinculado`
+      );
+    }
+
+    const number = String(phoneNumber).replace(/\D/g, "");
+
+    if (!number) {
+      throw new Error("Número de teléfono inválido");
+    }
+
+    const code = await sock.requestPairingCode(number);
+
+    return code;
+  } catch (error) {
+    console.error(
+      `[SUBBOT] Error solicitando código para ${id}:`,
+      error
+    );
+
+    throw error;
+  }
+}
+
+export async function launchAllSubbots() {
+  const bots = db.getAllBots();
+
+  if (!Array.isArray(bots) || bots.length === 0) {
+    console.log("[SUBBOT] No hay subbots registrados");
+    return [];
+  }
+
+  const launched = [];
+
+  for (const bot of bots) {
+    const id = bot.id || bot.jid;
+
+    if (!id) continue;
+
+    try {
+      await launchSubbot(id);
+
+      launched.push(id);
+
+      console.log(`[SUBBOT] Iniciado: ${id}`);
+    } catch (error) {
+      console.error(
+        `[SUBBOT] Error iniciando ${id}:`,
+        error
+      );
     }
   }
 
-  return { ok, fail, total: bots.length };
+  return launched;
+}
+
+export async function broadcastReaccionCanal(
+  channelJid,
+  messageId,
+  emoji = "❤️"
+) {
+  if (!channelJid || !messageId) {
+    throw new Error(
+      "Debes proporcionar el canal y el ID del mensaje"
+    );
+  }
+
+  const allSockets = getAllSockets();
+
+  const results = [];
+
+  for (const [id, sock] of allSockets.entries()) {
+    if (!sock?.user) continue;
+
+    try {
+      await sock.sendMessage(channelJid, {
+        react: {
+          text: emoji,
+          key: {
+            remoteJid: channelJid,
+            id: messageId
+          }
+        }
+      });
+
+      results.push({
+        id,
+        success: true
+      });
+    } catch (error) {
+      results.push({
+        id,
+        success: false,
+        error: error.message
+      });
+
+      console.error(
+        `[SUBBOT] Error reaccionando con ${id}:`,
+        error
+      );
+    }
+  }
+
+  return results;
 }
