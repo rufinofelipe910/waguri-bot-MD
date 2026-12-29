@@ -48,20 +48,22 @@ export default {
       return await reply({ text: texto })
     }
 
-    // COMPROBAR QUE EL BOT SELECCIONADO ESTÁ ACTIVO
-    const botSeleccionado = [...activeBots.values()].find(
-      bot => parseJid(bot.jid) === quotedSender &&
-             bot.status === 'online'
-    )
+    // COMPROBAR QUE EL BOT EXISTE ENTRE LOS ACTIVOS
+const botSeleccionado = [...activeBots.values()].find(bot => {
+  return parseJid(bot.jid) === quotedSender
+})
 
-    if (!botSeleccionado) {
-      return await reply({
-        text:
-          `❌ *Bot no disponible*\n\n` +
-          `El bot seleccionado no está conectado o no pertenece a los bots activos.\n\n` +
-          `⚔️ _Waguri Bot MD | Rey Rufino_`
-      })
-    }
+if (!botSeleccionado) {
+  return await reply({
+    text:
+      `❌ *No se encontró el bot seleccionado.*\n\n` +
+      `Comprueba que el mensaje citado pertenece a uno de tus sub-bots.\n\n` +
+      `⚔️ _Waguri Bot MD | Rey Rufino_`
+  })
+}
+
+// ESTABLECER BOT PRIMARIO
+db.setPrimary(from, quotedSender)
 
     // COMPROBAR SI YA ES EL PRIMARIO
     const current = parseJid(db.getPrimary(from))
