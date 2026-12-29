@@ -9,52 +9,82 @@ export default {
   adminOnly: true,
 
   async run({ from, msg, react, reply }) {
-    // Obtenemos la ID de la sesión del bot actual de forma segura usando el JID del mensaje
-    // En Baileys, msg.key.remoteJid o el contexto nos ayuda, pero para estar 100% seguros de quién está ejecutando el comando:
-    const miJid = msg.key.fromMe ? msg.key.participant || msg.key.remoteJid : null 
-    
-    const parseJid = (jid) => jid ? jid.split(':')[0].split('@')[0] : null
 
-    const quoted = msg.message?.extendedTextMessage?.contextInfo || msg.message?.imageMessage?.contextInfo || msg.message?.videoMessage?.contextInfo
-    const quotedSender = quoted?.participant ? parseJid(quoted.participant) : null
+    const parseJid = (jid) => {
+      if (!jid) return null
+      return jid.split(':')[0].split('@')[0]
+    }
 
-    // ─── SIN RESPONDER → MOSTRAR BOTS DISPONIBLES ───────
+    const quoted = msg.message?.extendedTextMessage?.contextInfo
+      || msg.message?.imageMessage?.contextInfo
+      || msg.message?.videoMessage?.contextInfo
+
+    const quotedSender = parseJid(quoted?.participant)
+
+    // MOSTRAR BOTS DISPONIBLES
     if (!quotedSender) {
+
       const botsActivos = [...activeBots.entries()]
         .filter(([, bot]) => bot.status === 'online')
 
-      let texto = `🤖 *¿A qué bot quieres como primario?*\n\n`
-      for (const [, bot] of botsActivos) {
-        const num = parseJid(bot.jid) || 'N/A'
-        texto += `  ✦ *${bot.label || 'Sub-Bot'}* → @${num}\n`
+      if (!botsActivos.length) {
+        return await reply({
+          text: '⚠️ No hay sub-bots conectados actualmente.'
+        })
       }
-      texto += `\n💡 Responde a un mensaje de ese bot y ejecuta *.setprimary* de nuevo.\n\n`
-      texto += `⚔️ _Yuta Okotsu MD | DuarteXV_`
+
+      let texto = `🤖 *Selecciona el bot primario*\n\n`
+
+      for (const [, bot] of botsActivos) {
+        const numero = parseJid(bot.jid) || 'N/A'
+
+        texto += `✦ *${bot.label || 'Sub-Bot'}*\n`
+        texto += `   @${numero}\n\n`
+      }
+
+      texto += `💡 Responde a un mensaje del bot que deseas establecer como primario y ejecuta *.setprimary*.\n\n`
+      texto += `⚔️ _Waguri Bot MD | Rey Rufino_`
 
       return await reply({ text: texto })
     }
 
-    // ─── RESPONDIENDO → ESTABLECER COMO PRIMARIO ───────
-    const whoNum = quotedSender
+    // COMPROBAR QUE EL BOT SELECCIONADO ESTÁ ACTIVO
+    const botSeleccionado = [...activeBots.values()].find(
+      bot => parseJid(bot.jid) === quotedSender &&
+             bot.status === 'online'
+    )
 
-    const current = db.getPrimary(from)
-    if (current === whoNum) {
-      return; // Si ya es el primario, salimos en silencio para evitar bucles de mensajes
+    if (!botSeleccionado) {
+      return await reply({
+        text:
+          `❌ *Bot no disponible*\n\n` +
+          `El bot seleccionado no está conectado o no pertenece a los bots activos.\n\n` +
+          `⚔️ _Waguri Bot MD | Rey Rufino_`
+      })
     }
 
-    // Guardamos en la base de datos
-    db.setPrimary(from, whoNum)
+    // COMPROBAR SI YA ES EL PRIMARIO
+    const current = parseJid(db.getPrimary(from))
 
-    // Evitamos el spam: Solo dejamos que responda el bot que fue citado
-    // Si el bot que ejecuta este código NO coincide con el número citado, se queda en silencio
-    // Pero si no podemos determinar miJid, dejamos que responda solo si el mensaje citado coincide
+    if (current === quotedSender) {
+      return await reply({
+        text: `⚠️ Este bot ya es el primario del grupo.`
+      })
+    }
+
+    // ESTABLECER BOT PRIMARIO
+    db.setPrimary(from, quotedSender)
+
     await react('✅')
+
     await reply({
       text:
         `✅ *Bot primario establecido*\n\n` +
-        `🤖 *${whoNum}* es ahora el bot principal.\n` +
-        `Los demás bots no responderán en este grupo.\n\n` +
-        `⚔️ _Yuta Okotsu MD | DuarteXV_`
+        `🤖 *${botSeleccionado.label || 'Sub-Bot'}*\n` +
+        `📱 Número: ${quotedSender}\n\n` +
+        `Este bot será el único autorizado para responder en este grupo.\n` +
+        `Los demás sub-bots permanecerán conectados, pero no responderán.\n\n` +
+        `🌸 _Waguri Bot MD | Rey Rufino_`
     })
   }
 }
