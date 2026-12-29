@@ -10,83 +10,99 @@ export default {
 
   async run({ from, msg, react, reply }) {
 
-    const parseJid = (jid) => {
+    const normalize = (jid) => {
       if (!jid) return null
+
       return jid.split(':')[0].split('@')[0]
     }
 
-    const quoted = msg.message?.extendedTextMessage?.contextInfo
-      || msg.message?.imageMessage?.contextInfo
-      || msg.message?.videoMessage?.contextInfo
+    const quoted =
+      msg.message?.extendedTextMessage?.contextInfo ||
+      msg.message?.imageMessage?.contextInfo ||
+      msg.message?.videoMessage?.contextInfo
 
-    const quotedSender = parseJid(quoted?.participant)
+    const participant = quoted?.participant
 
-    // MOSTRAR BOTS DISPONIBLES
-    if (!quotedSender) {
+    // MOSTRAR BOTS ACTIVOS
+    if (!participant) {
 
-      const botsActivos = [...activeBots.entries()]
+      const bots = [...activeBots.entries()]
         .filter(([, bot]) => bot.status === 'online')
 
-      if (!botsActivos.length) {
-        return await reply({
-          text: '⚠️ No hay sub-bots conectados actualmente.'
+      if (!bots.length) {
+        return reply({
+          text: '⚠️ No hay bots conectados actualmente.'
         })
       }
 
-      let texto = `🤖 *Selecciona el bot primario*\n\n`
+      let text = `🤖 *BOTS DISPONIBLES*\n\n`
 
-      for (const [, bot] of botsActivos) {
-        const numero = parseJid(bot.jid) || 'N/A'
+      for (const [id, bot] of bots) {
+        const number = normalize(bot.jid) || 'N/A'
 
-        texto += `✦ *${bot.label || 'Sub-Bot'}*\n`
-        texto += `   @${numero}\n\n`
+        text += `✦ *${bot.label || id}*\n`
+        text += `📱 ${number}\n\n`
       }
 
-      texto += `💡 Responde a un mensaje del bot que deseas establecer como primario y ejecuta *.setprimary*.\n\n`
-      texto += `⚔️ _Waguri Bot MD | Rey Rufino_`
+      text += `💡 Responde al mensaje del bot que deseas seleccionar y ejecuta *.setprimary*.\n\n`
+      text += `⚔️ _Waguri Bot MD | Rey Rufino_`
 
-      return await reply({ text: texto })
+      return reply({ text })
     }
 
-    // COMPROBAR QUE EL BOT EXISTE ENTRE LOS ACTIVOS
-const botSeleccionado = [...activeBots.values()].find(bot => {
-  return parseJid(bot.jid) === quotedSender
-})
+    // IDENTIFICAR EL BOT CITADO
+    const quotedId = normalize(participant)
 
-if (!botSeleccionado) {
-  return await reply({
-    text:
-      `❌ *No se encontró el bot seleccionado.*\n\n` +
-      `Comprueba que el mensaje citado pertenece a uno de tus sub-bots.\n\n` +
-      `⚔️ _Waguri Bot MD | Rey Rufino_`
-  })
-}
+    const selected = [...activeBots.entries()].find(([id, bot]) => {
 
-// ESTABLECER BOT PRIMARIO
-db.setPrimary(from, quotedSender)
+      if (bot.status !== 'online') return false
 
-    // COMPROBAR SI YA ES EL PRIMARIO
-    const current = parseJid(db.getPrimary(from))
+      const phone = normalize(bot.jid)
+      const lid = normalize(bot.lid)
 
-    if (current === quotedSender) {
-      return await reply({
-        text: `⚠️ Este bot ya es el primario del grupo.`
+      return quotedId === phone || quotedId === lid
+    })
+
+    if (!selected) {
+      return reply({
+        text:
+          `❌ *No se pudo identificar el bot.*\n\n` +
+          `El identificador del mensaje citado no coincide con ningún bot conectado.\n\n` +
+          `⚔️ _Waguri Bot MD | Rey Rufino_`
       })
     }
 
-    // ESTABLECER BOT PRIMARIO
-    db.setPrimary(from, quotedSender)
+    const [botId, bot] = selected
+
+    // GUARDAR EL NÚMERO REAL DEL BOT
+    const primaryNumber = normalize(bot.jid)
+
+    if (!primaryNumber) {
+      return reply({
+        text: '❌ No se pudo obtener el número del bot seleccionado.'
+      })
+    }
+
+    const current = normalize(db.getPrimary(from))
+
+    if (current === primaryNumber) {
+      return reply({
+        text: '⚠️ Este bot ya es el primario del grupo.'
+      })
+    }
+
+    db.setPrimary(from, primaryNumber)
 
     await react('✅')
 
-    await reply({
+    return reply({
       text:
-        `✅ *Bot primario establecido*\n\n` +
-        `🤖 *${botSeleccionado.label || 'Sub-Bot'}*\n` +
-        `📱 Número: ${quotedSender}\n\n` +
-        `Este bot será el único autorizado para responder en este grupo.\n` +
-        `Los demás sub-bots permanecerán conectados, pero no responderán.\n\n` +
-        `🌸 _Waguri Bot MD | Rey Rufino_`
+        `✅ *BOT PRIMARIO ESTABLECIDO*\n\n` +
+        `🤖 *${bot.label || botId}*\n` +
+        `📱 ${primaryNumber}\n\n` +
+        `Este bot será el único autorizado para responder en el grupo.\n` +
+        `Los demás bots permanecerán conectados, pero no responderán.\n\n` +
+        `⚔️ _Waguri Bot MD | Rey Rufino_`
     })
   }
 }
