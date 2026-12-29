@@ -1,6 +1,6 @@
 import axios from 'axios'
 
-const API_KEY = 'lem_316fcbcd534c8fb6ffec8fafa112dbd0685a4370'
+const API_KEY = 'star-2a5504bb0c0466eaf4980e5879a3757d'
 
 export default {
   name: ['chatgpt', 'gpt', 'waguri'],
@@ -16,7 +16,7 @@ export default {
 
       await react('💭')
 
-      const res = await axios.get('https://api.lempi.lat/ai/chatgpt', {
+      const res = await axios.get('https://starapi-mocha.vercel.app/ai/chatgpt', {
         params: { q: text, apikey: API_KEY },
         timeout: 30000
       })
